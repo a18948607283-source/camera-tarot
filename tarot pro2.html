@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>命运之门 - 3D 塔罗交互</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&display=swap" rel="stylesheet">
+    <style>
+        body { margin: 0; background: #05050a; color: #d4af37; font-family: 'Cinzel', serif; overflow: hidden; }
+        #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 5vh; }
+        h1 { font-size: 3rem; text-shadow: 0 0 20px rgba(212, 175, 55, 0.5); margin: 0; }
+        #hint { font-size: 1.2rem; color: #8c7ae6; margin-top: 10px; background: rgba(0,0,0,0.5); padding: 5px 15px; border-radius: 20px; }
+        
+        #result-card {
+            position: absolute; right: -400px; top: 50%; transform: translateY(-50%);
+            width: 320px; background: rgba(15, 15, 25, 0.9); border: 1px solid #d4af37;
+            padding: 30px; border-radius: 5px; transition: right 0.8s cubic-bezier(0.23, 1, 0.32, 1);
+            pointer-events: auto; backdrop-filter: blur(10px);
+        }
+        #result-card.active { right: 40px; }
+        .fortune-title { font-size: 1.8rem; border-bottom: 1px solid #444; margin-bottom: 15px; }
+        .label { color: #8c7ae6; font-size: 0.9rem; margin-top: 15px; display: block; }
+        .text { color: #eee; line-height: 1.6; font-family: sans-serif; font-size: 0.95rem; }
+        .perfume { margin-top: 20px; padding: 10px; border: 1px dashed #8c7ae6; color: #fff; text-align: center; }
+
+        canvas { display: block; }
+        #debug-video { position: absolute; bottom: 10px; left: 10px; width: 200px; height: 150px; border: 1px solid #333; transform: scaleX(-1); border-radius: 8px; }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>THE ORACLE</h1>
+        <div id="hint">正在连接星辰...请开启摄像头</div>
+    </div>
+
+    <div id="result-card">
+        <div class="fortune-title" id="card-name">牌名</div>
+        <span class="label">今日运势</span>
+        <div class="text" id="fortune-text">加载中...</div>
+        <span class="label">注意事项</span>
+        <div class="text" id="notice-text">加载中...</div>
+        <div class="perfume">
+            <span style="font-size: 0.8rem; color: #8c7ae6;">推荐香氛</span><br>
+            <span id="perfume-text">加载中...</span>
+        </div>
+    </div>
+
+    <video id="debug-video" autoplay playsinline></video>
+
+    <script src="https://cdn.jsdelivr.net/npm/three@0.152.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.2/dist/gsap.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <script>
+        /** --- 数据配置 --- **/
+        const TAROT_DATA = [
+            { name: "愚者 (The Fool)", fortune: "极其幸运。今日适合开启新尝试，宇宙在背后推你前行。", notice: "保持好奇心，但要注意脚下的碎石，避免盲目冲动。", perfume: "清新海洋调 (佛手柑、海盐)" },
+            { name: "魔术师 (The Magician)", fortune: "沟通力爆棚。今日你拥有将想法变为现实的所有工具。", notice: "专注！不要在多个目标间左右摇摆。", perfume: "草本木质调 (迷迭香、雪松)" },
+            { name: "女祭司 (The High Priestess)", fortune: "灵感极强。今日适合静心思考，直觉会告诉你答案。", notice: "不要急于表达，沉默有时是更有力的武器。", perfume: "淡雅花香调 (白茶、铃兰)" },
+            { name: "皇后 (The Empress)", fortune: "丰盛与爱。生活正处于温暖的收获期，感官享受增强。", notice: "去亲近自然，多关心身边人的感受。", perfume: "馥郁果香调 (保加利亚玫瑰、荔枝)" },
+            { name: "命运之轮 (Wheel of Fortune)", fortune: "转机降临。某种循环正在结束，好运正随风而至。", notice: "顺应变化，不要试图控制无法掌控的事。", perfume: "中性木质调 (檀香、甜橙)" },
+            { name: "太阳 (The Sun)", fortune: "光辉灿烂。今日是极其自信且成功的，一切阴影都将散去。", notice: "尽情展现才华，但不要因为过于耀眼而忽略他人。", perfume: "活力柑橘调 (橙花、琥珀)" },
+            // ... 实际开发中可补全22张，此处为演示核心逻辑
+        ];
+
+        /** --- 3D 核心变量 --- **/
+        let scene, camera, renderer, cards = [], particleSystem;
+        let appState = 'INITIAL'; // INITIAL -> FANNED -> PICKED
+        let handWasClosed = true;
+
+        /** --- 1. 初始化 3D 场景 --- **/
+        function initThree() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 1000);
+            camera.position.z = 15;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.body.appendChild(renderer.domElement);
+
+            const light = new THREE.PointLight(0xffffff, 1, 100);
+            light.position.set(5, 5, 5);
+            scene.add(new THREE.AmbientLight(0x404040, 2), light);
+
+            // 创建 22 张牌
+            const cardBack = 'https://images.unsplash.com/photo-1572916138174-0f27c3bccfa0?auto=format&fit=crop&q=80&w=400';
+            for (let i = 0; i < 22; i++) {
+                const group = new THREE.Group();
+                const geometry = new THREE.PlaneGeometry(3, 4.8);
+                
+                // 正面和背面
+                const backMat = new THREE.MeshStandardMaterial({ map: new THREE.TextureLoader().load(cardBack) });
+                const frontMat = new THREE.MeshStandardMaterial({ 
+                    map: new THREE.TextureLoader().load(`https://picsum.photos/seed/${i+10}/300/480`),
+                    side: THREE.BackSide 
+                });
+
+                const backMesh = new THREE.Mesh(geometry, backMat);
+                const frontMesh = new THREE.Mesh(geometry, frontMat);
+                
+                group.add(backMesh, frontMesh);
+                group.position.set(0, 0, -i * 0.05); // 初始堆叠状态
+                scene.add(group);
+                cards.push(group);
+            }
+
+            // 初始化边缘粒子
+            initParticles();
+            animate();
+        }
+
+        /** --- 2. 动画：扇形铺开 --- **/
+        function triggerFanOut() {
+            if (appState !== 'INITIAL') return;
+            appState = 'FANNED';
+            document.getElementById('hint').innerText = "伸出食指，抽取今日启示";
+
+            cards.forEach((card, i) => {
+                const angle = (i / 22 - 0.5) * Math.PI * 0.9; // 弧度范围
+                const radius = 8;
+                gsap.to(card.position, {
+                    x: Math.sin(angle) * radius,
+                    y: Math.cos(angle) * radius - 6,
+                    z: i * 0.1,
+                    duration: 1.5,
+                    ease: "expo.out"
+                });
+                gsap.to(card.rotation, {
+                    z: -angle,
+                    duration: 1.5,
+                    ease: "expo.out"
+                });
+            });
+        }
+
+        /** --- 3. 动画：抽取牌 --- **/
+        function triggerDraw() {
+            if (appState !== 'FANNED') return;
+            appState = 'PICKED';
+            
+            const pickIdx = Math.floor(Math.random() * cards.length);
+            const selectedCard = cards[pickIdx];
+
+            // 1. 其他牌消失
+            cards.forEach((card, i) => {
+                if (i !== pickIdx) {
+                    gsap.to(card.position, { y: -20, opacity: 0, duration: 1 });
+                }
+            });
+
+            // 2. 选中牌居中放大并翻转
+            gsap.to(selectedCard.position, { x: 0, y: 0, z: 8, duration: 1.2, ease: "back.out(1.7)" });
+            gsap.to(selectedCard.rotation, { x: 0, y: Math.PI, z: 0, duration: 1.5 });
+
+            // 3. 激活粒子边缘
+            particleSystem.visible = true;
+            gsap.to(particleSystem.scale, { x: 1, y: 1, z: 1, duration: 1 });
+
+            // 4. 显示数据
+            const data = TAROT_DATA[pickIdx % TAROT_DATA.length];
+            document.getElementById('card-name').innerText = data.name;
+            document.getElementById('fortune-text').innerText = data.fortune;
+            document.getElementById('notice-text').innerText = data.notice;
+            document.getElementById('perfume-text').innerText = data.perfume;
+            setTimeout(() => document.getElementById('result-card').classList.add('active'), 1000);
+        }
+
+        /** --- 4. 粒子效果逻辑 --- **/
+        function initParticles() {
+            const geo = new THREE.BufferGeometry();
+            const pos = new Float32Array(600 * 3);
+            for(let i=0; i<600*3; i++) pos[i] = (Math.random()-0.5) * 10;
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            const mat = new THREE.PointsMaterial({ color: 0xd4af37, size: 0.08, transparent: true, blending: THREE.AdditiveBlending });
+            particleSystem = new THREE.Points(geo, mat);
+            particleSystem.visible = false;
+            scene.add(particleSystem);
+        }
+
+        /** --- 5. MediaPipe 手势识别逻辑 --- **/
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.75, minTrackingConfidence: 0.75 });
+
+        hands.onResults((results) => {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) return;
+            const lm = results.multiHandLandmarks[0];
+
+            // A. 计算手掌张开度 (所有指尖到腕部的平均距离)
+            const wrist = lm[0];
+            const tips = [4, 8, 12, 16, 20];
+            let distSum = 0;
+            tips.forEach(i => distSum += Math.hypot(lm[i].x - wrist.x, lm[i].y - wrist.y));
+            const avgDist = distSum / 5;
+
+            // B. 逻辑判断：拳头 -> 五指张开 (触发铺开)
+            if (avgDist < 0.18) handWasClosed = true;
+            if (handWasClosed && avgDist > 0.45) {
+                triggerFanOut();
+                handWasClosed = false;
+            }
+
+            // C. 逻辑判断：仅伸出食指 (触发抽牌)
+            if (appState === 'FANNED') {
+                const isIndexUp = lm[8].y < lm[6].y - 0.1;
+                const isMiddleDown = lm[12].y > lm[10].y;
+                if (isIndexUp && isMiddleDown) {
+                    triggerDraw();
+                }
+            }
+        });
+
+        const videoElement = document.getElementById('debug-video');
+        const cameraMP = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+        
+        // 启动流程
+        window.onload = () => {
+            initThree();
+            cameraMP.start().then(() => {
+                document.getElementById('hint').innerText = "请面对摄像头：握拳后迅速张开五指";
+            });
+        };
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if (particleSystem.visible) {
+                const time = Date.now() * 0.002;
+                const attr = particleSystem.geometry.attributes.position;
+                for(let i=0; i<attr.count; i++) {
+                    const x = attr.getX(i);
+                    attr.setZ(i, Math.sin(time + x) * 0.5); // 边缘舞动频率
+                }
+                attr.needsUpdate = true;
+                particleSystem.rotation.y += 0.01;
+            }
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth/window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
